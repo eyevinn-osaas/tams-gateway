@@ -72,6 +72,9 @@ Optional variables: `PORT` (default `8000`), `AWS_REGION` (default
 `eu-north-1`), `CORS_ORIGIN` (comma-separated allowlist), `LOG_LEVEL`,
 `ENABLE_UI` (default `true`, serves the inspector UI at `/ui`), `HLS_URL_TTL`
 (default `21600`, presigned segment-URL lifetime in seconds for HLS output),
+`S3_PUT_URL_TTL` (default `900`, presigned PUT-URL lifetime in seconds for storage
+allocated by `POST /flows/{id}/storage`; raise it for writers that may stay offline
+longer than 15 minutes before finishing an upload),
 `LIVE_RECENCY_WINDOW` (default `30`, seconds within which the latest segment marks
 a flow live), `LIVE_WINDOW_SEC` (default `300`, span in seconds of the live
 HLS playlist DVR window ending at the live edge) and `WEBHOOK_TIMEOUT_MS` (default
@@ -99,20 +102,24 @@ to it; keep it below your ingress idle timeout and `KEEP_ALIVE_TIMEOUT_MS`, `0`
 disables the feature), `LONG_POLL_MAX_WAITERS` (default `1000`, requests held at
 once) and `LONG_POLL_MAX_WAITERS_PER_FLOW` (default `200`). A request over a cap
 is answered immediately as if `wait_ms` was absent. The held time is reported as
-`held` in `Server-Timing` and the timing log. Held requests live in memory and are
-woken only by segments registered through the same process, so this assumes a
-single gateway instance (as the deletion worker does); with several pods a reader
-whose request waits on a different pod than the writer's simply times out.
+`held` in `Server-Timing` and the timing log. Held requests live in memory, and a
+held reader is woken both by a segment registered through this instance and, across
+instances, by the segments changes feed (see below), so a reader held on one
+instance is woken no matter which instance stored the segment.
 
 Live edge in memory: the gateway keeps each flow's newest 64 segments in memory
 and answers `GET /flows/{id}/segments?reverse_order=true&limit=<n>` (no
 `timerange`, no `page`, `limit` below 64) and the long-poll's "is there something
 newer" check from there, so a live reader does not wait for CouchDB's index to
 take in the writes of a busy flow. A flow's entry is filled by a normal read,
-updated by every segment registered through this process and dropped when
-segments are deleted; any other listing still goes to CouchDB. It assumes a
-single gateway instance, like the long-poll. `SEGMENT_LIVE_CACHE=false` turns it
-off (default on). The step shows as `memory` in `Server-Timing`.
+updated by every segment registered through this instance, and kept in step with
+the other instances by following the segments `_changes` feed: a segment
+registered or deleted through any instance reaches every instance's live edge, so
+several instances behind one address give the same answers as one. When the feed
+is not connected or has fallen behind, the read bypasses the live edge and goes to
+CouchDB, so answers stay correct and only slower; any other listing always goes to
+CouchDB. `SEGMENT_LIVE_CACHE=false` turns the live edge off (default on), which
+also stops following the feed. The step shows as `memory` in `Server-Timing`.
 
 If you are using the couchDB and Minio services from OSC then this file will look like:
 
@@ -124,6 +131,12 @@ S3_ENDPOINT_URL=<LINK TO OSC MINIO SERVICES>
 AWS_ACCESS_KEY_ID=<RootUSer> //Set when creating OSC Minio Service
 AWS_SECRET_ACCESS_KEY=<RootPassword> //Set when creating OSC Minio Service
 ```
+
+Inside OSC, use the CouchDB instance's cluster-internal address (shown on the
+instance's page) as `DB_URL` instead of its public one, so database traffic skips
+the ingress. Keep `S3_ENDPOINT_URL` public: the gateway puts it in the download
+and upload links it hands to clients, and they reach storage from outside. The
+start-up log prints the database address with the user name and password masked.
 
 To start TAMS-Gateway
 
@@ -208,6 +221,13 @@ URLs served straight from the store.
 Only MPEG-TS (H.264/AAC) flows are playable; others return `415`. Browser playback
 also needs a CORS policy on the object store allowing `GET` + `Range` from the
 player origin.
+
+New object keys carry a file extension derived from the content type
+(`video/mp2t` becomes `.ts`, `video/mp4` becomes `.mp4`), so segment URIs in
+`output.m3u8` are directly playable by ffmpeg 8. Objects written before this
+change have no extension; ffmpeg 8's HLS demuxer rejects such segment URIs by
+default, so read those playlists with `-extension_picky 0`. Existing objects are
+not migrated. hls.js is unaffected.
 
 ## Webhooks (event notifications)
 

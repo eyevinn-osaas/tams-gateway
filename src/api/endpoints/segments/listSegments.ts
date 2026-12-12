@@ -28,6 +28,7 @@ import {
   primeLiveEdge,
   serveLiveEdge
 } from '../../utils/liveEdge';
+import { feedHealthy } from '../../utils/segmentFeed';
 
 const SegmentsArray = Type.Array(Segment);
 
@@ -51,8 +52,13 @@ const opts = {
         reverse_order: { type: 'boolean', default: false },
         // Opaque paging cursor (trait_resource_paged_key): the ts_start key of
         // the first segment of the requested page, as returned in a prior
-        // response's X-Paging-NextKey / Link header.
-        page: { type: 'string' },
+        // response's X-Paging-NextKey / Link header. Every cursor the gateway
+        // issues is a 20-digit zero-padded nanosecond key (toKey in
+        // ../../utils/timerange), so reject anything else with 400 rather than
+        // merge an arbitrary string into the ts_start Mango selector: a value
+        // ordered differently by JS and CouchDB can contradict the timerange
+        // bound and make CouchDB drop the index and scan every segment (#139).
+        page: { type: 'string', pattern: '^[0-9]{20}$' },
         // Long-poll extension, see the route description.
         wait_ms: { type: 'integer', minimum: 0 },
         newer_than: { type: 'string' }
@@ -159,7 +165,10 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
       const held = hold(id, wait_ms, closed.signal);
       if (held) {
         try {
-          const cachedEnd = newestEnd(id);
+          // Only trust the cached newest end while the changes feed is healthy;
+          // otherwise this instance may not have seen another instance's writes,
+          // so read the newest end from CouchDB.
+          const cachedEnd = feedHealthy() ? newestEnd(id) : undefined;
           let newestKey: string | null;
           if (cachedEnd !== undefined) {
             newestKey = cachedEnd;
@@ -244,9 +253,13 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
     const max = limit ?? DEFAULT_LIMIT;
     // Fetch one extra row to detect a following page without a second query.
     // A window that no segment ends after cannot hold any, so skip the query.
-    // The live edge (newest segments, no window, no page) can come from memory.
+    // The live edge (newest segments, no window, no page) can come from memory,
+    // but only while the changes feed is healthy: if it is not connected or has
+    // fallen behind, bypass the live edge and read CouchDB so answers stay
+    // correct across instances.
     const liveEdge =
       liveEdgeEnabled() &&
+      feedHealthy() &&
       Boolean(reverse_order) &&
       !timerange &&
       !page &&
